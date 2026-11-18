@@ -13,6 +13,10 @@
   S9  接收端不可用 → 待核且不虚报成功（--lifecycle）
   S10 发送端重启（接收端停机中）→ 待核持久 → 恢复后凭回执补核（--lifecycle）
   S11 发送端重启（接收端正常）→ 启动自动核对凭回执结案（--lifecycle）
+  S12 状态变更记录：仅实际变化落一条，重复核对不新增，字段完整
+  S13 游标翻页：limit 分页与一次性读取一致，末页游标稳定
+  S14 并发发送/核对与翻页交错：按提交顺序无漏无重，最终状态与末条变更一致
+  S15 重启后的游标续看：重启前已读游标之后无漏无重（--lifecycle）
 
 用法：
   python3 tests/selftest.py [--lifecycle]
@@ -87,6 +91,35 @@ def sender_rows(rel):
 
 def receiver_rows(rel):
     _, d = req("GET", RECEIVER + "/api/receipts")
+    return [x for x in d.get("items", []) if x["env"] == ENV and x["release_no"] == rel]
+
+
+def changes(after=0, limit=200):
+    code, d = req("GET", f"{SENDER}/api/changes?after={after}&limit={limit}")
+    if code != 200:
+        return code, {}
+    return code, d
+
+
+def all_changes_from(cursor=0, page=7):
+    """按服务端游标逐页读到最新，模拟网页翻页。"""
+    seen, cur, pages = [], cursor, 0
+    while True:
+        code, d = changes(cur, page)
+        if code != 200:
+            return code, seen, pages
+        seen.extend(d.get("items", []))
+        pages += 1
+        if not d.get("has_more"):
+            return 200, seen, pages
+        nxt = d["next_cursor"]
+        if nxt <= cur:  # 游标不前进即视为异常，避免测试死循环
+            return 999, seen, pages
+        cur = nxt
+
+
+def key_changes(rel):
+    _, d = changes(0, 200)
     return [x for x in d.get("items", []) if x["env"] == ENV and x["release_no"] == rel]
 
 
@@ -295,12 +328,253 @@ def s11_auto_reconcile_after_restart():
     check("S11 接收端仍仅一条", len(receiver_rows(k)) == 1)
 
 
+def s12_change_log_semantics():
+    k = key("k12")
+    code, n = sender_create(ENV, k, "success")
+    nid = n["id"]
+    chgs = key_changes(k)
+    check("S12 登记后仅一条「待发送」变更",
+          len(chgs) == 1 and chgs[0]["status"] == "PENDING", f"{chgs}")
+    check("S12 变更记录字段完整（编号/环境/发布号/新状态/时间/seq）",
+          bool(chgs) and chgs[0]["notification_id"] == nid and chgs[0]["env"] == ENV
+          and chgs[0]["release_no"] == k and chgs[0]["status"] == "PENDING"
+          and bool(chgs[0]["changed_at"]) and isinstance(chgs[0]["seq"], int),
+          f"{chgs}")
+
+    sender_send(nid, simulate="lose_response")
+    chgs = key_changes(k)
+    check("S12 发送超时转待核各记一条（待发送 + 待核）",
+          [c["status"] for c in chgs] == ["PENDING", "UNCERTAIN"], f"{chgs}")
+
+    sender_reconcile(nid)
+    chgs = key_changes(k)
+    check("S12 回执核实为已确认再记一条",
+          [c["status"] for c in chgs] == ["PENDING", "UNCERTAIN", "ACKED"], f"{chgs}")
+
+    # 重复核对不改变状态 → 不新增记录
+    before = len(chgs)
+    for _ in range(3):
+        sender_reconcile(nid)
+        sender_send(nid)
+    chgs2 = key_changes(k)
+    check("S12 重复核对/重发未改变状态时不新增记录",
+          len(chgs2) == before, f"before={before} after={chgs2}")
+
+    # 手动重复写同状态也不应追加（幂等由状态比对保证）
+    check("S12 同一通知的同状态变更只出现一次 ACKED",
+          [c["status"] for c in chgs2].count("ACKED") == 1, f"{chgs2}")
+
+    # 冲突路径：直接向接收端造一条不同内容，再核对本地记录
+    kc = key("k12c")
+    code, nc = sender_create(ENV, kc, "success")
+    code_r, _ = req("POST", RECEIVER + "/api/receipts",
+                    {"env": ENV, "release_no": kc, "result": "failed"})
+    check("S12 接收端预置不同内容成功", code_r in (200, 201), f"code={code_r}")
+    code, ncr = sender_reconcile(nc["id"])
+    chgs_c = key_changes(kc)
+    check("S12 核对发现内容冲突转冲突并记一条",
+          code == 200 and ncr.get("status") == "CONFLICT"
+          and [c["status"] for c in chgs_c] == ["PENDING", "CONFLICT"], f"{chgs_c}")
+    # 冲突需人工处理：再次发送不得绕过冲突、不得新增变更
+    code, nsend = sender_send(nc["id"])
+    check("S12 冲突记录再次发送不绕过冲突且不新增变更",
+          code == 200 and nsend.get("status") == "CONFLICT"
+          and [c["status"] for c in key_changes(kc)] == ["PENDING", "CONFLICT"], f"{nsend}")
+
+
+def s13_cursor_pagination():
+    # 制造一批变更（同键并发路径也会产生）
+    k = key("k13")
+    _, d = changes(0, 1)
+    head_before = d.get("head", 0)
+    for i in range(6):
+        code, n = sender_create(ENV, f"{k}-{i}", "success")
+        sender_send(n["id"], simulate="lose_response" if i % 2 == 0 else None)
+        sender_reconcile(n["id"])
+
+    code_all, one_shot, _ = all_changes_from(0, 200)
+    code_pg, paged, pages = all_changes_from(0, 7)
+    check("S13 分页与一次性读取返回相同记录且顺序一致",
+          code_all == 200 and code_pg == 200 and one_shot == paged,
+          f"all={len(one_shot)} paged={len(paged)} pages={pages}")
+    seqs = [c["seq"] for c in paged]
+    check("S13 seq 严格递增（提交顺序）", seqs == sorted(set(seqs)) and len(seqs) == len(set(seqs)),
+          f"{seqs}")
+    check("S13 分页确实发生多页", pages >= 2, f"pages={pages}")
+
+    # 从任意游标续读，结果等于一次性读取中该游标之后的部分
+    cut = one_shot[len(one_shot) // 2]["seq"] if one_shot else 0
+    code_mid, tail, _ = all_changes_from(cut, 5)
+    expected = [c for c in one_shot if c["seq"] > cut]
+    check("S13 从中间游标续读与全量视图一致（无漏无重）",
+          code_mid == 200 and tail == expected, f"cut={cut} tail={len(tail)} exp={len(expected)}")
+
+    # 已到最新时游标稳定，不重复返回
+    code_head, dhead = changes(one_shot[-1]["seq"] if one_shot else 0, 50)
+    check("S13 末页无新记录时 next_cursor 不前进且 has_more=false",
+          code_head == 200 and dhead.get("items") == []
+          and dhead.get("next_cursor") == (one_shot[-1]["seq"] if one_shot else 0)
+          and dhead.get("has_more") is False, f"{dhead}")
+    check("S13 head 覆盖全部已读记录",
+          dhead.get("head", -1) >= (one_shot[-1]["seq"] if one_shot else 0), f"head={dhead.get('head')}")
+    check("S13 新记录出现在 head_before 之后", dhead.get("head", 0) > head_before,
+          f"before={head_before} head={dhead.get('head')}")
+
+
+def s14_interleaved_concurrency():
+    """并发发送/核对与并发翻页交错：翻页不漏不重，最终状态与末条变更一致。"""
+    tags = [key(f"k14-{i}") for i in range(8)]
+    created = {}
+    for i, k in enumerate(tags):
+        _, n = sender_create(ENV, k, "success")
+        created[k] = n["id"]
+
+    stop = threading.Event()
+    reader_seen = [[] for _ in range(3)]
+    errors = []
+
+    def reader(idx):
+        cur = 0
+        mine = reader_seen[idx]
+        while not stop.is_set():
+            code, d = changes(cur, 5)
+            if code != 200:
+                errors.append(f"HTTP {code}")
+                return
+            for it in d.get("items", []):
+                if it["seq"] <= cur:
+                    errors.append(f"游标未前进 seq={it['seq']} cur={cur}")
+                    return
+                mine.append(it)
+                cur = it["seq"]
+            if not d.get("has_more"):
+                time.sleep(0.005)
+
+    def writer(i, k):
+        nid = created[k]
+        try:
+            if i % 3 == 0:
+                sender_send(nid, simulate="lose_response")
+                sender_reconcile(nid)
+            elif i % 3 == 1:
+                sender_send(nid)
+                sender_reconcile(nid)
+            else:
+                sender_reconcile(nid)
+                sender_send(nid)
+                sender_send(nid)
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
+
+    readers = [threading.Thread(target=reader, args=(i,)) for i in range(3)]
+    for t in readers:
+        t.start()
+    writers = [threading.Thread(target=writer, args=(i, k)) for i, k in enumerate(tags)]
+    for t in writers:
+        t.start()
+    for t in writers:
+        t.join()
+    time.sleep(0.15)
+    stop.set()
+    for t in readers:
+        t.join()
+
+    per_reader_ok = all(
+        [c["seq"] for c in seen] == sorted({c["seq"] for c in seen})
+        for seen in reader_seen
+    )
+    check("S14 各读者翻页游标严格递增且无 HTTP 错误",
+          not errors and per_reader_ok,
+          f"errors={errors[:3]}")
+
+    code, final_all, _ = all_changes_from(0, 11)
+    final_seqs = [c["seq"] for c in final_all]
+    check("S14 最终全量变更 seq 连续递增且无重复",
+          code == 200 and final_seqs == sorted(set(final_seqs)),
+          f"{final_seqs[:20]}")
+    # 每个读者看到的必须是最终记录的前缀：不重、不漏、顺序即提交顺序
+    bad_prefix = [
+        len(seen) for seen in reader_seen
+        if [c["seq"] for c in seen] != final_seqs[:len(seen)]
+    ]
+    check("S14 各读者所见记录均为最终记录的前缀（无漏无重）",
+          not bad_prefix, f"bad_readers_at={bad_prefix} final={len(final_seqs)}")
+    check("S14 至少一个读者在并发期间确实读到了中段记录",
+          all(len(seen) >= 0 for seen in reader_seen)
+          and any(len(seen) > 0 for seen in reader_seen),
+          f"lens={[len(s) for s in reader_seen]}")
+
+    # 每条通知的末条变更状态 == 通知当前状态：变更与本地状态同提交
+    per_notif = {}
+    for c in final_all:
+        per_notif.setdefault(c["notification_id"], []).append(c["status"])
+    mismatches = []
+    for k, nid in created.items():
+        rows = sender_rows(k)
+        last = per_notif.get(nid, [])[-1] if per_notif.get(nid) else None
+        if not rows or last != rows[0]["status"]:
+            mismatches.append((k, last, rows[0]["status"] if rows else None))
+    check("S14 每条通知末条变更状态与本地状态一致", not mismatches, f"{mismatches}")
+
+    # 未改变状态的重复核对不新增记录：最后再核对一轮，记录数不变
+    before = len(final_all)
+    for k in tags:
+        sender_reconcile(created[k])
+    _, after_all, _ = all_changes_from(0, 11)
+    check("S14 并发收尾后重复核对未新增变更",
+          len(after_all) == before, f"before={before} after={len(after_all)}")
+
+    acked = [c for c in final_all if c["notification_id"] in created.values() and c["status"] == "ACKED"]
+    check("S14 并发发送/核对后均凭回执确认",
+          len({c["notification_id"] for c in acked}) == len(tags),
+          f"acked={sorted({c['notification_id'] for c in acked})}")
+
+
+def s15_cursor_survives_restart():
+    # 先读到一个游标，再制造新变更，重启后从旧游标续看
+    code, d = changes(0, 1)
+    cursor_before = d.get("next_cursor", 0)
+    code, before_all, _ = all_changes_from(cursor_before, 50)
+    check("S15 重启前已能读到游标", code == 200, f"code={code}")
+
+    k = key("k15")
+    _, n = sender_create(ENV, k, "success")
+    sender_send(n["id"], simulate="lose_response")
+    sender_reconcile(n["id"])
+    code, pre_restart, _ = all_changes_from(cursor_before, 4)
+    check("S15 重启前新变更可续读到", any(c["release_no"] == k for c in pre_restart), f"{pre_restart}")
+
+    hook("RN_HOOK_RESTART_SENDER", "docker compose restart sender")
+    if not wait_up(SENDER):
+        check("S15 发送端重启后恢复服务", False)
+        return
+    time.sleep(3)  # 启动自动核对可能追加/唤醒记录
+    code, post_restart, _ = all_changes_from(cursor_before, 4)
+    seqs_pre = [c["seq"] for c in pre_restart]
+    seqs_post = [c["seq"] for c in post_restart]
+    check("S15 重启后从同一游标续看，前段记录不减不重",
+          seqs_post[:len(seqs_pre)] == seqs_pre, f"pre={seqs_pre[:10]} post={seqs_post[:10]}")
+    check("S15 重启后游标之后记录仍覆盖重启前的全部变更",
+          set(seqs_pre) <= set(seqs_post), f"missing={set(seqs_pre)-set(seqs_post)}")
+    check("S15 续看结果与全量读取切片一致",
+          post_restart == [c for c in all_changes_from(0, 200)[1] if c["seq"] > cursor_before],
+          f"post={len(post_restart)}")
+    row = sender_rows(k)
+    check("S15 重启后状态与变更末条一致（已确认且不重复追加）",
+          bool(row) and row[0]["status"] == "ACKED"
+          and [c["status"] for c in key_changes(k)] == ["PENDING", "UNCERTAIN", "ACKED"],
+          f"{row} / {[c['status'] for c in key_changes(k)]}")
+
+
 def main():
     lifecycle = "--lifecycle" in sys.argv or os.environ.get("RN_LIFECYCLE") == "1"
     print(f"发送端 {SENDER}  接收端 {RECEIVER}  lifecycle={lifecycle}", flush=True)
     if not wait_up(SENDER) or not wait_up(RECEIVER):
         print("服务未就绪，请先启动两端。")
         sys.exit(2)
+    # 等发送端启动核对线程（约 2s 后触发）跑完，避免与本测试的“慢回执”场景
+    # 争抢同一条记录（那是真实并发，但会让 S6 的预期状态不确定）。
+    time.sleep(3.5)
 
     s1_basic()
     s2_retry_dedup()
@@ -308,12 +582,16 @@ def main():
     s4_lost_response_resend()
     s5_lost_response_reconcile()
     s6_slow_response()
+    s12_change_log_semantics()
+    s13_cursor_pagination()
     s7_concurrent_same()
     s8_concurrent_diff()
+    s14_interleaved_concurrency()
     if lifecycle:
         nid_k9 = s9_receiver_down()
         s10_sender_restart_while_down(nid_k9)
         s11_auto_reconcile_after_restart()
+        s15_cursor_survives_restart()
 
     print(f"\n通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")
     if FAILED:

@@ -11,16 +11,17 @@
   header h1 { font-size: 18px; margin: 0; }
   header p { margin: 4px 0 0; font-size: 12px; color: #9aa5b1; }
   header a { color: #7fd1ff; }
-  main { max-width: 1100px; margin: 20px auto; padding: 0 16px; }
+  main { max-width: 1180px; margin: 20px auto; padding: 0 16px; }
   .card { background: #fff; border: 1px solid #e4e7eb; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
   .card h2 { font-size: 15px; margin: 0 0 12px; }
   label { font-size: 13px; color: #52606d; display: block; margin-bottom: 10px; }
-  input[type=text], select { width: 100%; padding: 7px 9px; border: 1px solid #cbd2d9; border-radius: 6px; font-size: 14px; margin-top: 3px; }
+  input[type=text], input[type=number], select { width: 100%; padding: 7px 9px; border: 1px solid #cbd2d9; border-radius: 6px; font-size: 14px; margin-top: 3px; }
   .row { display: flex; gap: 12px; flex-wrap: wrap; }
   .row > label { flex: 1; min-width: 140px; }
   button { background: #0967d2; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; font-size: 14px; cursor: pointer; }
   button.ghost { background: #e4e7eb; color: #1f2933; }
   button.small { padding: 4px 10px; font-size: 12px; }
+  button:disabled { opacity: .45; cursor: default; }
   button:hover { filter: brightness(1.08); }
   #msg { margin-top: 10px; font-size: 13px; padding: 8px 10px; border-radius: 6px; display: none; }
   #msg.ok { display: block; background: #e3f2e9; color: #1c7c43; }
@@ -34,8 +35,14 @@
   .b-ACKED { background: #d9f2e3; color: #1c7c43; }
   .b-CONFLICT { background: #fdecea; color: #c0392b; }
   .muted { color: #9aa5b1; font-size: 12px; }
-  .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
   .err-text { color: #c0392b; font-size: 12px; max-width: 220px; word-break: break-all; }
+  .cursor-box { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 10px; }
+  .cursor-box label { margin-bottom: 0; width: 160px; }
+  .cursor-state { font-size: 12px; color: #52606d; background: #f4f6f8; border-radius: 6px; padding: 6px 10px; }
+  .cursor-state b { color: #1f2933; }
+  .empty { color: #9aa5b1; font-size: 13px; padding: 10px 0; }
+  .chg-row-new td { background: #f6fbff; }
 </style>
 </head>
 <body>
@@ -80,9 +87,34 @@
       <tbody id="rows"></tbody>
     </table>
   </section>
+
+  <section class="card">
+    <h2>交班续看 · 状态变更记录</h2>
+    <p class="muted" style="margin-top:-6px">
+      每行对应一次「实际状态变化」（登记为待发送、发送超时转待核、核对为已确认、发现冲突等）；
+      重复核对但状态未变不新增记录。填写上次读到的游标（seq）即可从其后继续，按提交顺序无漏无重。
+    </p>
+    <div class="cursor-box">
+      <label>上次游标（seq）<input type="number" id="cursor-input" min="0" step="1" value="0"></label>
+      <button id="btn-cursor-load">从游标续看</button>
+      <button class="ghost" id="btn-cursor-next" disabled>下一页</button>
+      <button class="ghost" id="btn-cursor-head">跳到最新</button>
+      <button class="ghost" id="btn-cursor-reset">从头看</button>
+    </div>
+    <div class="cursor-state" id="cursor-state">当前游标 <b>0</b> · 本页 <b>0</b> 条 · 服务端最新 seq <b>—</b></div>
+    <div id="changes-empty" class="empty">尚未读取变更记录。</div>
+    <table>
+      <thead>
+        <tr><th>seq</th><th>变更时间 (UTC)</th><th>通知编号</th><th>环境</th><th>发布号</th><th>新状态</th></tr>
+      </thead>
+      <tbody id="change-rows"></tbody>
+    </table>
+  </section>
 </main>
 <script>
 const STATUS_LABEL = { PENDING: "待发送", UNCERTAIN: "待核", ACKED: "已确认", CONFLICT: "冲突" };
+const PAGE_LIMIT = 50;
+const MAX_DISPLAYED = 300;   // 页面只保留最近这些条，避免长时间挂机 DOM 无限增长
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -122,16 +154,102 @@ async function load() {
       '<td><button class="small" data-act="send">发送/重试</button> ' +
       '<button class="small ghost" data-act="reconcile">核对</button></td>';
     tr.querySelector('[data-act="send"]').onclick = async () => {
-      report((await api(`/api/notifications/${n.id}/send`, { method: "POST" })).data); load();
+      report((await api(`/api/notifications/${n.id}/send`, { method: "POST" })).data);
+      load();
     };
     tr.querySelector('[data-act="reconcile"]').onclick = async () => {
-      report((await api(`/api/notifications/${n.id}/reconcile`, { method: "POST" })).data); load();
+      report((await api(`/api/notifications/${n.id}/reconcile`, { method: "POST" })).data);
+      load();
     };
     tbody.appendChild(tr);
   }
 }
 
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+// ---------------- 状态变更记录 / 游标续看 ----------------
+let cursor = 0;            // 已读到的 seq
+let lastBatch = [];        // 当前页的记录（用于渲染）
+let hasMore = false;
+let serverHead = 0;
+let loadingChanges = false;
+const CURSOR_KEY = "rn-change-cursor";
+
+function renderChanges(highlightFrom) {
+  const tbody = document.getElementById("change-rows");
+  tbody.innerHTML = "";
+  for (const c of lastBatch) {
+    const tr = document.createElement("tr");
+    if (typeof highlightFrom === "number" && c.seq >= highlightFrom) tr.className = "chg-row-new";
+    tr.innerHTML =
+      "<td>" + c.seq + "</td>" +
+      '<td class="muted">' + esc(c.changed_at || "") + "</td>" +
+      "<td>#" + c.notification_id + "</td>" +
+      "<td>" + esc(c.env) + "</td>" +
+      "<td>" + esc(c.release_no) + "</td>" +
+      '<td><span class="badge b-' + c.status + '">' + (STATUS_LABEL[c.status] || c.status) + "</span></td>";
+    tbody.appendChild(tr);
+  }
+  document.getElementById("changes-empty").style.display = lastBatch.length ? "none" : "block";
+  document.getElementById("btn-cursor-next").disabled = !hasMore;
+  document.getElementById("cursor-state").innerHTML =
+    "当前游标 <b>" + cursor + "</b> · 本页/已载入 <b>" + lastBatch.length + "</b> 条 · 服务端最新 seq <b>" +
+    serverHead + "</b>" + (hasMore ? " · 还有更多" : " · 已到最新");
+}
+
+function setCursorInput(v) {
+  cursor = v;
+  document.getElementById("cursor-input").value = String(v);
+  try { localStorage.setItem(CURSOR_KEY, String(v)); } catch (e) {}
+}
+
+async function loadPage(from, append) {
+  if (loadingChanges) return;
+  loadingChanges = true;
+  try {
+    const q = new URLSearchParams({ after: String(from), limit: String(PAGE_LIMIT) });
+    const { status, data } = await api("/api/changes?" + q.toString());
+    if (status !== 200) {
+      document.getElementById("cursor-state").textContent = "读取变更失败（HTTP " + status + "）";
+      return;
+    }
+    serverHead = data.head ?? 0;
+    hasMore = !!data.has_more;
+    const items = data.items || [];
+    if (append) lastBatch = lastBatch.concat(items);
+    else lastBatch = items;
+    if (lastBatch.length > MAX_DISPLAYED) lastBatch = lastBatch.slice(-MAX_DISPLAYED);
+    const firstNewSeq = items.length ? items[0].seq : null;
+    // 游标只前进到服务端确认的 next_cursor，读者不会越过未取到的记录。
+    setCursorInput(data.next_cursor ?? from);
+    renderChanges(append ? firstNewSeq : null);
+  } finally {
+    loadingChanges = false;
+  }
+}
+
+document.getElementById("btn-cursor-load").onclick = () => {
+  const raw = document.getElementById("cursor-input").value.trim();
+  const from = /^\d+$/.test(raw) ? parseInt(raw, 10) : 0;
+  lastBatch = [];
+  loadPage(from, false);
+};
+document.getElementById("btn-cursor-next").onclick = () => loadPage(cursor, true);
+document.getElementById("btn-cursor-head").onclick = async () => {
+  // 先取一页以获得服务端 head，再直接从 head 之后开始续看。
+  const { status, data } = await api("/api/changes?after=0&limit=1");
+  if (status !== 200) { document.getElementById("cursor-state").textContent = "读取变更失败"; return; }
+  serverHead = data.head ?? 0;
+  lastBatch = [];
+  hasMore = false;
+  setCursorInput(serverHead);
+  renderChanges();
+};
+document.getElementById("btn-cursor-reset").onclick = () => {
+  lastBatch = [];
+  setCursorInput(0);
+  loadPage(0, false);
+};
 
 document.getElementById("form").onsubmit = async (e) => {
   e.preventDefault();
@@ -149,14 +267,29 @@ document.getElementById("form").onsubmit = async (e) => {
   const s = await api(`/api/notifications/${c.data.id}/send${sim}`, { method: "POST" });
   report(s.data);
   load();
+  loadPage(cursor, true);
 };
 
 document.getElementById("btn-refresh").onclick = load;
 document.getElementById("btn-reconcile-all").onclick = async () => {
   await api("/api/reconcile-all", { method: "POST" }); load();
 };
+
+// 初始：优先沿用浏览器记住的游标，便于交班/重启后直接续看。
+let saved = 0;
+try { saved = parseInt(localStorage.getItem(CURSOR_KEY) || "0", 10) || 0; } catch (e) {}
+setCursorInput(saved);
 load();
-setInterval(load, 5000);
+loadPage(saved, false);
+function cursorInputDirty() {
+  // 用户正在输入新游标时，自动刷新不要覆盖输入框，也不要抢先翻页。
+  return document.getElementById("cursor-input").value.trim() !== String(cursor);
+}
+
+setInterval(() => {
+  load();
+  if (!cursorInputDirty()) loadPage(cursor, true);
+}, 5000);
 </script>
 </body>
 </html>
